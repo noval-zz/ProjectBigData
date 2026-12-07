@@ -1,0 +1,19 @@
+# Blokir seluruh file dataset mentah & terkompresi (> 5000 MB)
+*.jsonl
+*.json
+*.tsv
+*.csv
+*.parquet
+*.zip
+*.gz
+
+# Blokir folder lokal penyimpanan dataset & output sementara
+dataset/
+dataset_youtube/
+output/
+data/
+
+# File sistem & cache Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
