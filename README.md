@@ -8,7 +8,7 @@ Repositori Proyek Akhir Mata Kuliah **Big Data & Distributed Computing**.
 | No | Nama Mahasiswa | NIM | Kelas |
 | :--- | :--- | :--- | :--- |
 | 1 | Muhammad Fiqri Sinrang | 241011119 | IK24A
-| 2 | Muhammad Bintang | NIM 24011083 | IK24A
+| 2 | Muhammad Bintang | 24011083 | IK24A
 | 3 | Muhammad Arkan Naim | 241011123 | IK24C
 | 4 | Muhammad Akmal Ahsan | 241011124 | IK24C
 | 5 | Andi Ahmad Naufal Madani | 241011128 | IK24C
