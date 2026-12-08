@@ -1,4 +1,4 @@
-# Rancang Bangun Distributed ETL Pipeline Berbasis Pure PySpark untuk Pengolahan Dataset Interaksi YouTube dengan Optimalisasi Partitioning dan Benchmarking Format Mentah vs Apache Parquet
+# Rancang Bangun Distributed ETL Pipeline Berbasis Pure PySpark untuk Pengolahan Dataset Interaksi YouTube (> 5000 MB) dengan Optimalisasi Partitioning dan Benchmarking Format Mentah vs Apache Parquet
 
 Repositori Proyek Akhir Mata Kuliah **Big Data & Distributed Computing**.
 
