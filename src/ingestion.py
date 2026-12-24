@@ -93,22 +93,32 @@ def prepare_dataset_from_gdrive(
 
         if source_zst and os.path.exists(source_zst):
             print(f"Menggunakan file .zst dari Google Drive mount: {source_zst}")
+            _stream_extract_zst_to_jsonl(source_zst, out_meta, target_mb=target_mb)
         else:
             import gdown
 
             source_zst = os.path.join(output_dir, DEFAULT_GDRIVE_ZST_NAME)
-            if force or not os.path.exists(source_zst) or os.path.getsize(source_zst) == 0:
+            try:
+                if force or not os.path.exists(source_zst) or os.path.getsize(source_zst) == 0:
+                    print(
+                        f"Mengunduh {DEFAULT_GDRIVE_ZST_NAME} dari Google Drive (ID: {drive_file_id})..."
+                    )
+                    downloaded = gdown.download(id=drive_file_id, output=source_zst, quiet=False)
+                    if not downloaded or not os.path.exists(source_zst):
+                        raise RuntimeError("gdown gagal mengunduh file dari Google Drive.")
+                    downloaded_temp_zst = True
+
+                _stream_extract_zst_to_jsonl(source_zst, out_meta, target_mb=target_mb)
+            except Exception as err:
                 print(
-                    f"Mengunduh {DEFAULT_GDRIVE_ZST_NAME} dari Google Drive (ID: {drive_file_id})..."
+                    f"Gagal mengunduh/mengekstrak dari Google Drive ({err}). "
+                    "Beralih ke streaming langsung dari Zenodo..."
                 )
-                gdown.download(id=drive_file_id, output=source_zst, quiet=False)
-                downloaded_temp_zst = True
-
-        _stream_extract_zst_to_jsonl(source_zst, out_meta, target_mb=target_mb)
-
-        if downloaded_temp_zst and not keep_zst and os.path.exists(source_zst):
-            os.remove(source_zst)
-            print(f"File sementara {source_zst} dihapus untuk menghemat ruang disk Colab.")
+                return download_youtube_dataset(output_dir=output_dir, target_mb=target_mb, force=force)
+            finally:
+                if downloaded_temp_zst and not keep_zst and os.path.exists(source_zst):
+                    os.remove(source_zst)
+                    print(f"File sementara {source_zst} dihapus untuk menghemat ruang disk Colab.")
 
     _download_channels_from_zenodo(out_channel, force=force)
     return out_meta, out_channel
