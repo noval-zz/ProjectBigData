@@ -25,6 +25,8 @@ def clean_and_select_videos(sdf_videos: DataFrame) -> DataFrame:
         & (F.col("channel_id") != "")
         & (F.col("views") > 0)
         & (F.col("duration_sec") > 0)
+        & (F.col("likes") >= 0)
+        & (F.col("dislikes") >= 0)
     )
     return sdf_filtered
 
@@ -40,11 +42,14 @@ def engineer_interaction_metrics(sdf_filtered: DataFrame) -> DataFrame:
         )
         .withColumn(
             "like_ratio",
-            F.round(F.col("likes") / (F.col("likes") + F.col("dislikes") + F.lit(1)), 4),
+            F.when(
+                F.col("total_reactions") > 0,
+                F.round(F.col("likes") / F.col("total_reactions"), 4),
+            ).otherwise(F.lit(0.0)),
         )
         .withColumn(
             "views_per_second",
-            F.round(F.col("views") / (F.col("duration_sec") + F.lit(1)), 2),
+            F.round(F.col("views") / F.col("duration_sec"), 2),
         )
     )
 
