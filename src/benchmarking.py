@@ -6,8 +6,15 @@ import matplotlib.pyplot as plt
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from src.ingestion import get_video_schema, load_raw_videos
+from src.ingestion import load_raw_videos
 from src.preprocessing import aggregate_by_category
+
+
+def _ensure_parent_dir(path: str) -> None:
+    """Membuat direktori induk jika path memiliki folder."""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
 
 
 def get_path_size_mb(path: str) -> float:
@@ -120,10 +127,42 @@ def benchmark_partitioning(
             results.append({"partitions": int(num_parts), "time_sec": round(elapsed, 2)})
             print(f"Partisi = {num_parts:2d} -> Waktu eksekusi: {elapsed:.2f} detik", flush=True)
     finally:
-        spark.conf.set("spark.sql.adaptive.enabled", prev_aqe)
-        spark.conf.set("spark.sql.shuffle.partitions", prev_shuffle)
+        if prev_aqe is not None:
+            spark.conf.set("spark.sql.adaptive.enabled", prev_aqe)
+        if prev_shuffle is not None:
+            spark.conf.set("spark.sql.shuffle.partitions", prev_shuffle)
 
     return results
+
+
+def _write_sample_jsonl_from_source(
+    spark: SparkSession,
+    source_path: str,
+    sample_path: str,
+    n_rows: int,
+) -> float:
+    """Menulis file sampel JSONL kecil secara hemat RAM dari file mentah atau Parquet."""
+    _ensure_parent_dir(sample_path)
+    if os.path.isfile(source_path):
+        written_bytes = 0
+        with open(source_path, "rb") as src, open(sample_path, "wb") as dst:
+            for idx, line in enumerate(src):
+                if idx >= n_rows:
+                    break
+                dst.write(line)
+                written_bytes += len(line)
+        return written_bytes / (1024 * 1024)
+
+    # Jika sumber berupa folder Parquet, ambil sampel kecil tanpa menumpuk cache
+    sdf_sample = (
+        spark.read.parquet(source_path)
+        .select("video_id", "category", "views", "likes", "dislikes", "engagement_rate_pct")
+        .limit(n_rows)
+    )
+    with open(sample_path, "w", encoding="utf-8") as dst:
+        for json_line in sdf_sample.toJSON().toLocalIterator():
+            dst.write(json_line + "\n")
+    return os.path.getsize(sample_path) / (1024 * 1024)
 
 
 def benchmark_pandas_vs_pyspark(
@@ -139,32 +178,32 @@ def benchmark_pandas_vs_pyspark(
         sample_sizes = [50_000, 100_000, 200_000]
 
     os.makedirs(sample_dir, exist_ok=True)
-    sdf_base = spark.read.parquet(parquet_path).select(
-        "video_id", "category", "views", "likes", "dislikes", "engagement_rate_pct"
-    )
     results: list[dict[str, Any]] = []
 
     for n_rows in sample_sizes:
         sample_path = os.path.join(sample_dir, f"sample_{n_rows}.jsonl")
         try:
             if not os.path.exists(sample_path):
-                # Mengambil sampel kecil secara terukur sebelum menguji pembacaan Pandas vs PySpark
-                pdf_seed = sdf_base.limit(n_rows).toPandas()
-                pdf_seed.to_json(sample_path, orient="records", lines=True)
-                del pdf_seed
-                gc.collect()
-
-            sample_mb = os.path.getsize(sample_path) / (1024 * 1024)
+                sample_mb = _write_sample_jsonl_from_source(spark, parquet_path, sample_path, n_rows)
+            else:
+                sample_mb = os.path.getsize(sample_path) / (1024 * 1024)
 
             # 1. Pengujian Pandas (Single-node & Eager)
             spark.catalog.clearCache()
             gc.collect()
             t_pd = time.perf_counter()
             pdf = pd.read_json(sample_path, lines=True)
-            _ = pdf.groupby("category", as_index=False).agg(
-                total_videos=("video_id", "count"),
-                total_views=("views", "sum"),
-                avg_engagement_pct=("engagement_rate_pct", "mean"),
+            cat_col = "category" if "category" in pdf.columns else "categories"
+            id_col = "video_id" if "video_id" in pdf.columns else "display_id"
+            views_col = "views" if "views" in pdf.columns else "view_count"
+            metric_col = "engagement_rate_pct" if "engagement_rate_pct" in pdf.columns else "like_count"
+            pdf[cat_col] = pdf[cat_col].fillna("Unknown").astype(str)
+            pdf[views_col] = pd.to_numeric(pdf[views_col], errors="coerce").fillna(0)
+            pdf[metric_col] = pd.to_numeric(pdf[metric_col], errors="coerce").fillna(0)
+            _ = pdf.groupby(cat_col, as_index=False).agg(
+                total_videos=(id_col, "count"),
+                total_views=(views_col, "sum"),
+                avg_metric=(metric_col, "mean"),
             )
             pandas_sec = time.perf_counter() - t_pd
             del pdf
@@ -174,12 +213,17 @@ def benchmark_pandas_vs_pyspark(
             spark.catalog.clearCache()
             t_sp = time.perf_counter()
             sdf_sample = spark.read.json(sample_path)
+            cols = set(sdf_sample.columns)
+            s_cat = "category" if "category" in cols else "categories"
+            s_id = "video_id" if "video_id" in cols else "display_id"
+            s_views = "views" if "views" in cols else "view_count"
+            s_metric = "engagement_rate_pct" if "engagement_rate_pct" in cols else "like_count"
             _ = (
-                sdf_sample.groupBy("category")
+                sdf_sample.groupBy(F.coalesce(F.col(s_cat), F.lit("Unknown")).alias("cat"))
                 .agg(
-                    F.count("video_id").alias("total_videos"),
-                    F.sum("views").alias("total_views"),
-                    F.avg("engagement_rate_pct").alias("avg_engagement_pct"),
+                    F.count(s_id).alias("total_videos"),
+                    F.sum(F.col(s_views).cast("long")).alias("total_views"),
+                    F.avg(F.col(s_metric).cast("double")).alias("avg_metric"),
                 )
                 .collect()
             )
@@ -208,7 +252,7 @@ def plot_format_comparison(
     out_path: str = "assets/benchmark_format_comparison.png",
 ) -> str:
     """Membuat grafik perbandingan ukuran (MB) dan waktu agregasi JSONL vs Parquet."""
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    _ensure_parent_dir(out_path)
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.6))
 
     formats = ["JSONL Mentah", "Apache Parquet\n(Hasil ETL)"]
@@ -223,7 +267,7 @@ def plot_format_comparison(
     )
     axes[0].set_ylabel("Ukuran (MB)")
     axes[0].bar_label(bars1, fmt="%.1f MB", padding=4)
-    axes[0].set_ylim(0, max(sizes) * 1.18 if sizes else 1)
+    axes[0].set_ylim(0, max(sizes) * 1.18 if max(sizes) > 0 else 1)
     axes[0].grid(axis="y", linestyle="--", alpha=0.4)
 
     bars2 = axes[1].bar(formats, times, color=colors, width=0.55)
@@ -233,7 +277,7 @@ def plot_format_comparison(
     )
     axes[1].set_ylabel("Waktu Eksekusi (detik)")
     axes[1].bar_label(bars2, fmt="%.2f dtk", padding=4)
-    axes[1].set_ylim(0, max(times) * 1.18 if times else 1)
+    axes[1].set_ylim(0, max(times) * 1.18 if max(times) > 0 else 1)
     axes[1].grid(axis="y", linestyle="--", alpha=0.4)
 
     fig.suptitle("Benchmark 1: Raw JSONL (>5 GB) vs Apache Parquet", fontsize=13, fontweight="bold")
@@ -248,7 +292,7 @@ def plot_partitioning_benchmark(
     out_path: str = "assets/benchmark_partitioning.png",
 ) -> str:
     """Membuat grafik pengaruh jumlah partisi terhadap waktu eksekusi PySpark."""
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    _ensure_parent_dir(out_path)
     parts = [str(r["partitions"]) for r in part_results]
     times = [r["time_sec"] for r in part_results]
     best_idx = times.index(min(times))
@@ -266,7 +310,7 @@ def plot_partitioning_benchmark(
     )
     ax.set_xlabel("Jumlah Partisi (repartition & shuffle.partitions)")
     ax.set_ylabel("Waktu Eksekusi Agregasi (detik)")
-    ax.set_ylim(0, max(times) * 1.2 if times else 1)
+    ax.set_ylim(0, max(times) * 1.2 if max(times) > 0 else 1)
     ax.grid(axis="y", linestyle="--", alpha=0.4)
     plt.tight_layout()
     plt.savefig(out_path, dpi=150, bbox_inches="tight")
@@ -279,9 +323,9 @@ def plot_pandas_vs_pyspark(
     out_path: str = "assets/benchmark_pandas_vs_pyspark.png",
 ) -> str:
     """Membuat grafik perbandingan waktu Pandas vs PySpark pada sampel kecil."""
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    _ensure_parent_dir(out_path)
     labels = [
-        f"{r['rows'] // 1000}rb baris\n({r['sample_mb']:.0f} MB)" if "sample_mb" in r else f"{r['rows']:,}"
+        f"{r['rows'] // 1000}rb baris\n({r['sample_mb']:.0f} MB)" if r["rows"] >= 1000 and "sample_mb" in r else f"{r['rows']:,}"
         for r in sample_results
     ]
     pd_times = [r["pandas_sec"] for r in sample_results]
@@ -304,7 +348,8 @@ def plot_pandas_vs_pyspark(
         fontsize=11.5,
         fontweight="bold",
     )
-    ax.set_ylim(0, max(max(pd_times), max(sp_times)) * 1.25 if sample_results else 1)
+    max_t = max(max(pd_times, default=0), max(sp_times, default=0))
+    ax.set_ylim(0, max_t * 1.25 if max_t > 0 else 1)
     ax.legend()
     ax.grid(axis="y", linestyle="--", alpha=0.4)
     plt.tight_layout()
@@ -319,12 +364,12 @@ def plot_top_categories(
     top_n: int = 10,
 ) -> DataFrame:
     """Membuat grafik Top N kategori video YouTube berdasarkan total views."""
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    _ensure_parent_dir(out_path)
     sdf_agg = aggregate_by_category(sdf_parquet)
     rows = sdf_agg.limit(top_n).collect()
 
     cats = [str(r["category"]) for r in rows][::-1]
-    raw_views = [int(r["total_views"]) for r in rows][::-1]
+    raw_views = [int(r["total_views"] or 0) for r in rows][::-1]
     max_v = max(raw_views) if raw_views else 1
     scale, unit = (1e9, "Miliar") if max_v >= 1e9 else (1e6, "Juta")
     scaled_views = [v / scale for v in raw_views]
@@ -334,7 +379,7 @@ def plot_top_categories(
     ax.bar_label(bars, fmt=f"%.1f {unit}", padding=4, fontsize=9)
     ax.set_xlabel(f"Total Views ({unit})")
     ax.set_title(f"Top {top_n} Kategori Video YouTube Berdasarkan Total Views (Hasil ETL)", fontsize=12, fontweight="bold")
-    ax.set_xlim(0, max(scaled_views) * 1.22 if scaled_views else 1)
+    ax.set_xlim(0, max(scaled_views) * 1.22 if max(scaled_views) > 0 else 1)
     ax.grid(axis="x", linestyle="--", alpha=0.4)
     plt.tight_layout()
     plt.savefig(out_path, dpi=150, bbox_inches="tight")
@@ -350,7 +395,7 @@ def save_benchmark_summary(
     out_path: str = "assets/benchmark_summary.md",
 ) -> str:
     """Menyimpan seluruh hasil benchmark dan insight ke file Markdown (.md)."""
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    _ensure_parent_dir(out_path)
     best_part = min(part_results, key=lambda x: x["time_sec"])
     top_rows = sdf_agg.limit(10).collect()
 
@@ -394,8 +439,8 @@ def save_benchmark_summary(
     ])
     for row in top_rows:
         lines.append(
-            f"| {row['category']} | {row['total_videos']:,} | {row['total_views']:,} | "
-            f"{row['avg_engagement_pct']:.3f}% | {row['avg_like_ratio']:.3f} | {row['max_likes']:,} |"
+            f"| {row['category']} | {int(row['total_videos'] or 0):,} | {int(row['total_views'] or 0):,} | "
+            f"{float(row['avg_engagement_pct'] or 0.0):.3f}% | {float(row['avg_like_ratio'] or 0.0):.3f} | {int(row['max_likes'] or 0):,} |"
         )
 
     with open(out_path, "w", encoding="utf-8") as f:
